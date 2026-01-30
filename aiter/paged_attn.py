@@ -244,15 +244,18 @@ class PagedAttention:
         fp8_out_scale=None,
         mtp: int = 1,
         output_dtype: torch.dtype = None,
+        partition_size: int = 256,
     ) -> torch.Tensor:
         # Whether to use rocm custom paged attention or not
         num_seqs, num_heads, head_size = query.shape
         block_size = key_cache.size(3)
         output = torch.empty_like(query, dtype=output_dtype)
 
+        # Use provided partition_size or default
+        effective_partition_size = partition_size if partition_size in [64, 128, 256, 512] else 256
         max_num_partitions = (
-            max_seq_len + _PARTITION_SIZE_ROCM - 1
-        ) // _PARTITION_SIZE_ROCM
+            max_seq_len + effective_partition_size - 1
+        ) // effective_partition_size
         tmp_output = torch.empty(
             size=(num_seqs, num_heads, max_num_partitions, head_size),
             dtype=output.dtype,
@@ -289,7 +292,7 @@ class PagedAttention:
             k_scale,
             v_scale,
             fp8_out_scale if cpa_fp8_out else None,
-            _PARTITION_SIZE_ROCM,
+            effective_partition_size,
             q_scale=q_scale,
             mtp=mtp,
         )
