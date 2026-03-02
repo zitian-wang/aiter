@@ -292,6 +292,7 @@ class PagedAttention:
             _PARTITION_SIZE_ROCM,
             q_scale=q_scale,
             mtp=mtp,
+            debug_buffer=None,  # Debug buffer not used in this path
         )
         if cpa_fp8_out:
             return output.view(num_seqs, num_heads * head_size)

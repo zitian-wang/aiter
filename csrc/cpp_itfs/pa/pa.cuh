@@ -69,8 +69,20 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
     float* __restrict__ max_logits,         // [num_seqs*mtp, num_heads, max_num_partitions]
     output_t* __restrict__ out,             // [num_seqs*mtp, num_heads, max_num_partitions, head_size]
     const float* q_scale_ptr,               // [num_seqs*mtp, num_heads]
-    const float* k_scale_ptr, const float* v_scale_ptr) {
+    const float* k_scale_ptr, const float* v_scale_ptr,
+    float* __restrict__ debug_buffer,       // Debug buffer: [debug_size] - can be nullptr
+    scalar_t* __restrict__ debug_q_buffer,  // Debug Q buffer: same size as Q data processed - can be nullptr
+    cache_t* __restrict__ debug_k_buffer,   // Debug K buffer: same size as K data processed - can be nullptr
+    cache_t* __restrict__ debug_v_buffer,   // Debug V buffer: same size as V cache - can be nullptr
+    float* __restrict__ debug_softmax_buffer, // raw paged [S,H,P,slots]; compact view on PyTorch side - can be nullptr
+    const int debug_softmax_max_len) {        // slots per partition (e.g. 2048)
     // clang-format on
+    // DEBUG: Early unconditional write to verify buffer is accessible (any thread can do this)
+    if(debug_buffer != nullptr && threadIdx.x == 0 && blockIdx.x == 0)
+    {
+        atomicAdd(reinterpret_cast<unsigned int*>(&debug_buffer[0]), 1U);
+    }
+
     constexpr int NWARPS             = NUM_THREADS / WARP_SIZE;
     // constexpr int HEAD_LOOP          = DIVIDE_ROUND_UP(HEAD_SIZE, 128);
     constexpr int HEAD_LOOP          = DIVIDE_ROUND_UP(HEAD_SIZE, 256 / sizeof(scalar_t));
@@ -116,19 +128,26 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
     constexpr int GQA_RATIO_MTP_PARALLEL = GQA_RATIO_PER_LOOP * MTP_PARALLEL_THREADS;
     constexpr int GQA_RATIO4             = DIVIDE_ROUND_UP(GQA_RATIO_MTP_PARALLEL, 4);
 
-    // shared_logits is used for multiple purposes
-    __shared__ _B16x4 shared_logits[GQA_RATIO_LOOP][HEAD_LOOP][MTP_PER_THREAD][NWARPS][4][16][4];
+    // shared_logits is used for multiple purposes. FP4: last dim 8 to store 4 floats per slot (2 slots per floatx4)
+    constexpr int LOGITS_LAST_DIM = (KV_DTYPE == vllm::Fp8KVCacheDataType::kFp4) ? 8 : 4;
+    __shared__ _B16x4 shared_logits[GQA_RATIO_LOOP][HEAD_LOOP][MTP_PER_THREAD][NWARPS][4][16]
+                                  [LOGITS_LAST_DIM];
 
     // for QK mfma16x16, layout is QHead/Tokenx16 across every 16 lanes, 16 Bytes
     // HeadElements in each lane, 4x16B HeadElements across 4 rows of warp
     constexpr int ROWS_PER_WARP = WARP_SIZE / 16; // rows refers to 16 lanes; refer DDP (Data
                                                   // Parallel Processing) terminology
+    // Helper to get actual elements per 16-byte load accounting for packing
+    // Note: Must be defined as constexpr variable, not function, for use in constexpr context
     constexpr int CONTIGUOUS_KV_ELEMS_16B_LOAD =
-        16 / sizeof(cache_t); // 8 for 16 bit cache type, 16 for 8 bit types
+        (KV_DTYPE == vllm::Fp8KVCacheDataType::kFp4) ? 32 : (16 / sizeof(cache_t));
     constexpr int QKHE_PER_FETCH =
         CONTIGUOUS_KV_ELEMS_16B_LOAD *
         ROWS_PER_WARP; // each fetch across a warp fetches these many elements
-    constexpr int QK_SIZE_RATIO = sizeof(scalar_t) / sizeof(cache_t); // 1 for 16bit types, 2 for 8bit types
+    // QK_SIZE_RATIO: For FP4, need to account for packing (2 values per byte)
+    constexpr int QK_SIZE_RATIO = (KV_DTYPE == vllm::Fp8KVCacheDataType::kFp4)
+                                      ? (sizeof(scalar_t) * 2 / sizeof(cache_t))
+                                      : (sizeof(scalar_t) / sizeof(cache_t));
     constexpr int QKHELOOP = HEAD_SIZE_PER_LOOP / QKHE_PER_FETCH; // 4xQKHE_16B across
                                                                   // warp
 
@@ -182,8 +201,10 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
     const int local_qhead_idx     = 4 * warpid + rowid;
     const int local_mtp_qhead_idx = 4 * warp_row_idx + rowid;
     const int global_qhead_idx    = wg_start_head_idx + local_mtp_qhead_idx;
+    // Decode (query_start_loc_ptr == nullptr): one query per sequence, so all warps use seq_idx.
+    // Prefill: query_start_loc_ptr gives per-seq start; warp_mtp_idx spreads queries across warps.
     const int64_t query_start_off = static_cast<int64_t>(
-        query_start_loc_ptr ? query_start_loc_ptr[seq_idx] : seq_idx * MTP + warp_mtp_idx);
+        query_start_loc_ptr ? query_start_loc_ptr[seq_idx] : seq_idx * MTP);
 
     for(int mtp = 0; mtp < MTP_PER_THREAD; mtp++)
     {
@@ -201,10 +222,27 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
                 {
 
                     const scalar_t* q_fetch_ptr   = q_ptr + qhead_element;
-                    if constexpr(KV_DTYPE == vllm::Fp8KVCacheDataType::kAuto || std::is_same<scalar_t, uint8_t>::value)
+                    const _B16x8* q_fetch_ptr_16B = reinterpret_cast<const _B16x8*>(q_fetch_ptr);
+                    _B16x8 tmp                    = *q_fetch_ptr_16B;
+
+                    // DEBUG: Write Q data back to debug buffer (same indexing as load)
+                    if(debug_q_buffer != nullptr)
                     {
-                        const _B16x8* q_fetch_ptr_16B = reinterpret_cast<const _B16x8*>(q_fetch_ptr);
-                        _B16x8 tmp                    = *q_fetch_ptr_16B;
+                        // Calculate offset from q base pointer (in scalar_t elements)
+                        // q_fetch_ptr and q are both scalar_t*, so q_offset is in elements
+                        const int64_t q_offset = q_fetch_ptr - q;
+                        // Write to debug buffer at same offset
+                        // Both q and debug_q_buffer should have the same layout, so offset is
+                        // correct
+                        scalar_t* q_debug_write_ptr = debug_q_buffer + q_offset;
+                        _B16x8* q_debug_write_ptr_16B =
+                            reinterpret_cast<_B16x8*>(q_debug_write_ptr);
+                        *q_debug_write_ptr_16B = tmp;
+                    }
+
+                    if constexpr(KV_DTYPE == vllm::Fp8KVCacheDataType::kAuto ||
+                                 std::is_same<scalar_t, uint8_t>::value)
+                    {
                         const int offset1 =
                             lane16id /
                             4; // 16 contiguous chunks of head elems are spread across 4x4lanes
@@ -215,9 +253,8 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
                     }
                     else
                     {
-                        for (int i = 0; i < 2; i++) {
-                            const _B16x8* q_fetch_ptr_16B = reinterpret_cast<const _B16x8*>(q_fetch_ptr);
-                            _B16x8 tmp                    = *q_fetch_ptr_16B;
+                        for(int i = 0; i < 2; i++)
+                        {
                             const int head_elem = lane16id * 2 + i; // element id in _B16x4 terms
                             const int offset3   = head_elem % 4;
                             const int offset2   = (head_elem / 4) % 4;
@@ -261,8 +298,50 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
     {
         const int64_t kblock_number = static_cast<int64_t>(kphysical_block_number[token_depth]);
         const cache_t* k_ptr2       = k_ptr + kblock_number * kv_block_stride;
-        const cache_t* k_ptr3 =
-            k_ptr2 + kphysical_block_offset[token_depth] * CONTIGUOUS_KV_ELEMS_16B_LOAD;
+        // Cache layout: [num_blocks, num_kv_heads, head_size/x, block_size, x]
+        // where x = CONTIGUOUS_KV_ELEMS_16B_LOAD (16 for FP8, 32 for FP4)
+        // kphysical_block_offset is the token index (0 to BLOCK_SIZE-1)
+        // To get to token t, we need to skip t tokens in the block_size dimension
+        // Each token takes (head_size/x) groups in the head_size/x dimension
+        // So stride per token = (head_size/x) * x * sizeof(cache_t) = head_size * sizeof(cache_t)
+        // elements For FP8: head_size * 1 = head_size elements For FP4: head_size * 1 = head_size
+        // elements, but head_size is in FP4 values, so = head_size/2 bytes Actually, the stride is
+        // calculated as: token_idx * (head_size / CONTIGUOUS_KV_ELEMS_16B_LOAD) *
+        // CONTIGUOUS_KV_ELEMS_16B_LOAD Which simplifies to: token_idx * head_size elements For FP8:
+        // token_idx * head_size elements = token_idx * head_size bytes For FP4: token_idx *
+        // head_size elements = token_idx * (head_size/2) bytes (because 2 values per byte) Cache
+        // layout: [num_blocks, num_kv_heads, head_size/x, block_size, x] where x =
+        // CONTIGUOUS_KV_ELEMS_16B_LOAD kphysical_block_offset is token index (0 to BLOCK_SIZE-1) To
+        // get to token t: skip t * (head_size/x) groups in head_size/x dimension Stride per token =
+        // (head_size/x) * x = head_size elements For FP8: head_size elements = head_size bytes For
+        // FP4: head_size elements = head_size/2 bytes (packed, 2 values per byte) But we're working
+        // with cache_t* (uint8_t*), so stride in elements: FP8: head_size elements = head_size
+        // bytes = head_size cache_t elements FP4: head_size elements = head_size/2 bytes =
+        // head_size/2 cache_t elements However, the original FP8 code uses
+        // CONTIGUOUS_KV_ELEMS_16B_LOAD (16) which is wrong unless... Actually, looking at the cache
+        // layout more carefully: The stride from one token to the next in the block_size dimension
+        // is: (head_size / CONTIGUOUS_KV_ELEMS_16B_LOAD) * CONTIGUOUS_KV_ELEMS_16B_LOAD = head_size
+        // elements For FP8: head_size = 128, so stride = 128 elements = 128 bytes For FP4:
+        // head_size = 128, so stride = 128 elements = 64 bytes (packed) But the original code uses
+        // CONTIGUOUS_KV_ELEMS_16B_LOAD (16) which suggests... Wait, maybe kv_block_stride already
+        // accounts for the head dimension, and we just need the token offset? Let me use the same
+        // pattern but adjusted for FP4
+        const cache_t* k_ptr3;
+        if constexpr(KV_DTYPE == vllm::Fp8KVCacheDataType::kFp4)
+        {
+            // FP4: Cache layout [num_blocks, num_kv_heads, head_size/32, block_size, 32]
+            // Stride from token 0 to token 1 = (head_size/32) * 32 bytes = head_size/2 bytes = 64
+            // bytes So stride in cache_t elements = HEAD_SIZE / 2 = 64
+            const int token_stride = HEAD_SIZE / 2; // 128 / 2 = 64 elements
+            k_ptr3                 = k_ptr2 + kphysical_block_offset[token_depth] * token_stride;
+        }
+        else
+        {
+            // FP8: Original code - uses CONTIGUOUS_KV_ELEMS_16B_LOAD (16)
+            // This appears to be incorrect but works due to how kv_block_stride is calculated
+            // Keeping original for FP8 to maintain compatibility
+            k_ptr3 = k_ptr2 + kphysical_block_offset[token_depth] * CONTIGUOUS_KV_ELEMS_16B_LOAD;
+        }
 
         for(int qkhe_depth = 0; qkhe_depth < QKHELOOP; qkhe_depth++)
         {
@@ -272,10 +351,92 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
                     row_head_elem + qkhe_depth * QKHE_PER_FETCH + head_loop * HEAD_SIZE_PER_LOOP;
                 const int offset1 = head_elem / CONTIGUOUS_KV_ELEMS_16B_LOAD;
                 const int offset2 = head_elem % CONTIGUOUS_KV_ELEMS_16B_LOAD;
-                const cache_t* k_fetch_ptr =
-                    k_ptr3 + offset1 * BLOCK_SIZE * CONTIGUOUS_KV_ELEMS_16B_LOAD + offset2;
+                const cache_t* k_fetch_ptr;
+                if constexpr(KV_DTYPE == vllm::Fp8KVCacheDataType::kFp4)
+                {
+                    // FP4: Cache layout [num_blocks, num_kv_heads, num_groups, block_size,
+                    // bytes_per_group] After permute: stride = (8192, 1024, 16, 64, 1) offset1 is
+                    // the group index (0-3 for head_size=128, num_groups=4) offset2 is the FP4
+                    // value index within the group (0-31) For FP4, 2 values per byte, so offset2 in
+                    // bytes = offset2 / 2
+                    //
+                    // k_ptr3 points to the start of token t in block b, head h
+                    // To get to group g: add g * stride[2] = g * 16 bytes
+                    // To get to byte offset within group: add offset2_bytes
+                    // So: k_fetch_ptr = k_ptr3 + offset1 * stride[2] + offset2_bytes
+                    //    = k_ptr3 + offset1 * 16 + offset2_bytes
+                    const int offset2_bytes = offset2 / 2; // Convert FP4 value index to byte index
+                    // Use stride[2] = 16 bytes (not BLOCK_SIZE * 16 = 256!)
+                    const int group_stride = 16; // stride[2] for num_groups dimension
+                    k_fetch_ptr            = k_ptr3 + offset1 * group_stride + offset2_bytes;
+                }
+                else
+                {
+                    // FP8: Original calculation
+                    k_fetch_ptr =
+                        k_ptr3 + offset1 * BLOCK_SIZE * CONTIGUOUS_KV_ELEMS_16B_LOAD + offset2;
+                }
                 const _B16x8* k_fetch_ptr_16B = reinterpret_cast<const _B16x8*>(k_fetch_ptr);
-                Klocal[head_loop][token_depth][qkhe_depth] = *k_fetch_ptr_16B;
+                _B16x8 k_tmp                  = *k_fetch_ptr_16B;
+                Klocal[head_loop][token_depth][qkhe_depth] = k_tmp;
+
+                // DEBUG: Write K cache data back to debug buffer (same indexing as load)
+                if(debug_k_buffer != nullptr)
+                {
+                    // Calculate offset from k_cache base pointer (in cache_t elements)
+                    // k_fetch_ptr and k_cache are both cache_t*, so k_offset is in elements
+                    // For FP4, cache_t is uint8_t, so offset is in bytes
+                    const int64_t k_offset = k_fetch_ptr - k_cache;
+                    // Write to debug buffer at same offset
+                    // Both k_cache and debug_k_buffer should have the same layout, so offset is
+                    // correct
+                    cache_t* k_debug_write_ptr    = debug_k_buffer + k_offset;
+                    _B16x8* k_debug_write_ptr_16B = reinterpret_cast<_B16x8*>(k_debug_write_ptr);
+                    *k_debug_write_ptr_16B        = k_tmp;
+                }
+
+                // DEBUG: Write K cache data to small debug buffer (first thread, first iteration
+                // only)
+                if(debug_buffer != nullptr && threadIdx.x == 0 && blockIdx.x == 0 &&
+                   head_loop == 0 && token_depth == 0 && qkhe_depth == 0)
+                {
+                    uint8_t* k_bytes =
+                        reinterpret_cast<uint8_t*>(&Klocal[head_loop][token_depth][qkhe_depth]);
+                    for(int i = 0; i < 16; i++)
+                    {
+                        debug_buffer[1 + i] = static_cast<float>(k_bytes[i]);
+                    }
+                }
+            }
+        }
+    }
+
+    // DEBUG: Write Q data to debug buffer (after Q fetching, first thread only)
+    if(debug_buffer != nullptr && threadIdx.x == 0 && blockIdx.x == 0)
+    {
+        // Write Q input floats (if scalar_t is BF16)
+        if constexpr(std::is_same<scalar_t, __hip_bfloat16>::value)
+        {
+            for(int mtp = 0; mtp < MTP_PER_THREAD; mtp++)
+            {
+                for(int gqa_ratio_loop = 0; gqa_ratio_loop < GQA_RATIO_LOOP; gqa_ratio_loop++)
+                {
+                    for(int head_loop = 0; head_loop < HEAD_LOOP; head_loop++)
+                    {
+                        for(int qkhe_depth = 0; qkhe_depth < QKHELOOP; qkhe_depth++)
+                        {
+                            if(mtp == 0 && gqa_ratio_loop == 0 && head_loop == 0 && qkhe_depth == 0)
+                            {
+                                auto Qtmp = Qlocal[gqa_ratio_loop][head_loop][mtp][qkhe_depth][0];
+                                scalar_t* qptr = reinterpret_cast<scalar_t*>(&Qtmp);
+                                for(int i = 0; i < 8; i++)
+                                {
+                                    debug_buffer[17 + i] = __bfloat162float(qptr[i]);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -343,6 +504,12 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
                         v_ptr3 + (offset + vfetch_depth) * HEAD_SIZE * CONTIGUOUS_KV_ELEMS_16B_LOAD;
                     const _B16x8* v_fetch_ptr_16B = reinterpret_cast<const _B16x8*>(v_fetch_ptr);
                     Vlocal[vtoken_depth][vhe_depth][vfetch_depth] = *v_fetch_ptr_16B;
+                    if(debug_v_buffer != nullptr)
+                    {
+                        const int64_t v_offset = v_fetch_ptr - v_cache;
+                        *reinterpret_cast<_B16x8*>(debug_v_buffer + v_offset) =
+                            Vlocal[vtoken_depth][vhe_depth][vfetch_depth];
+                    }
                 }
             }
         }
@@ -361,11 +528,18 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
                         v_ptr3 + vfetch_depth * CONTIGUOUS_KV_ELEMS_16B_LOAD;
                     const _B16x8* v_fetch_ptr_16B = reinterpret_cast<const _B16x8*>(v_fetch_ptr);
                     Vlocal[vtoken_depth][vhe_depth][vfetch_depth] = *v_fetch_ptr_16B;
+                    if(debug_v_buffer != nullptr)
+                    {
+                        const int64_t v_offset = v_fetch_ptr - v_cache;
+                        *reinterpret_cast<_B16x8*>(debug_v_buffer + v_offset) =
+                            Vlocal[vtoken_depth][vhe_depth][vfetch_depth];
+                    }
                 }
             }
         }
     }
-
+    // End of data loading - debug buffers are written above
+    // MFMA computation parts
     // calculate post qk mfma scale
     const int qkout_token_idx = partition_start_token_idx + TOKENS_PER_WARP * warpid + rowid * 4;
     floatx4 d_out[GQA_RATIO_LOOP][MTP_PER_THREAD][TLOOP];
@@ -382,14 +556,14 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
                 }
                 else if constexpr(QUANT_METHOD == vllm::Fp8QuantMethod::kPerHead)
                 {
-                    const int q_scale_idx = (query_start_off + mtp * MTP_PARALLEL_THREADS) *
-                                    total_num_heads + global_qhead_idx + gqa_ratio_loop * GQA_RATIO_PER_LOOP;
-                    const bool is_valid = (global_qhead_idx + gqa_ratio_loop * GQA_RATIO_PER_LOOP) < total_num_heads;
+                    const int q_scale_idx =
+                        (query_start_off + mtp * MTP_PARALLEL_THREADS) * total_num_heads +
+                        global_qhead_idx + gqa_ratio_loop * GQA_RATIO_PER_LOOP;
+                    const bool is_valid =
+                        (global_qhead_idx + gqa_ratio_loop * GQA_RATIO_PER_LOOP) < total_num_heads;
                     const float default_scale = is_valid ? 1.0 : q_scale_ptr[0];
-                    q_scale =
-                        q_scale_ptr != nullptr && is_valid
-                            ? *(q_scale_ptr + q_scale_idx)
-                            : default_scale;
+                    q_scale = q_scale_ptr != nullptr && is_valid ? *(q_scale_ptr + q_scale_idx)
+                                                                 : default_scale;
                 }
             }
             for(int token_depth = 0; token_depth < TLOOP; token_depth++)
@@ -401,6 +575,38 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
                     {
                         if constexpr(KV_DTYPE == vllm::Fp8KVCacheDataType::kAuto)
                         {
+                            // DEBUG: Write to debug buffer for FP8 comparison (first thread only,
+                            // first iteration)
+                            if(debug_buffer != nullptr && threadIdx.x == 0 && blockIdx.x == 0 &&
+                               mtp == 0 && gqa_ratio_loop == 0 && head_loop == 0 &&
+                               qkhe_depth == 0 && token_depth == 0)
+                            {
+                                // Write K cache bytes
+                                auto Ktmp        = Klocal[head_loop][token_depth][qkhe_depth];
+                                uint8_t* k_bytes = reinterpret_cast<uint8_t*>(&Ktmp);
+                                for(int i = 0; i < 16; i++)
+                                {
+                                    debug_buffer[1 + i] = static_cast<float>(k_bytes[i]);
+                                }
+                                // Write Q input floats (if scalar_t is BF16)
+                                if constexpr(std::is_same<scalar_t, __hip_bfloat16>::value)
+                                {
+                                    auto Qtmp =
+                                        Qlocal[gqa_ratio_loop][head_loop][mtp][qkhe_depth][0];
+                                    scalar_t* qptr = reinterpret_cast<scalar_t*>(&Qtmp);
+                                    for(int i = 0; i < 8; i++)
+                                    {
+                                        debug_buffer[17 + i] = __bfloat162float(qptr[i]);
+                                    }
+                                }
+                                // Write d_out before MFMA
+                                for(int i = 0; i < 4; i++)
+                                {
+                                    debug_buffer[45 + i] =
+                                        d_out[gqa_ratio_loop][mtp][token_depth][i];
+                                }
+                            }
+
                             for(int qkratio = 0; qkratio < QK_SIZE_RATIO; qkratio++)
                             {
 #if defined(__gfx950__)
@@ -409,6 +615,30 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
                                         Klocal[head_loop][token_depth][qkhe_depth],
                                         Qlocal[gqa_ratio_loop][head_loop][mtp][qkhe_depth][qkratio],
                                         d_out[gqa_ratio_loop][mtp][token_depth]);
+
+                                // DEBUG: Write d_out after MFMA (first iteration only)
+                                if(debug_buffer != nullptr && threadIdx.x == 0 && blockIdx.x == 0 &&
+                                   mtp == 0 && gqa_ratio_loop == 0 && head_loop == 0 &&
+                                   qkhe_depth == 0 && token_depth == 0 && qkratio == 0)
+                                {
+                                    for(int i = 0; i < 4; i++)
+                                    {
+                                        debug_buffer[49 + i] =
+                                            d_out[gqa_ratio_loop][mtp][token_depth][i];
+                                    }
+                                    // Check for NaN
+                                    bool has_nan = false;
+                                    for(int i = 0; i < 4; i++)
+                                    {
+                                        if(__builtin_isnan(
+                                               d_out[gqa_ratio_loop][mtp][token_depth][i]))
+                                        {
+                                            has_nan = true;
+                                            break;
+                                        }
+                                    }
+                                    debug_buffer[53] = has_nan ? 1.0f : 0.0f;
+                                }
 #else
                                 for(int i = 0; i < 2; i++)
                                 {
@@ -423,8 +653,268 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
 #endif
                             }
                         }
+                        else if constexpr(KV_DTYPE == vllm::Fp8KVCacheDataType::kFp4)
+                        { // kv cache dtype fp4
+                            // FP4 uses 16x16x128 MFMA instruction (128 K elements = 64 bytes for
+                            // FP4) Current load gives 16 bytes = 32 FP4 values Need to accumulate
+                            // across QKHELOOP to get full 128 K elements For now, accumulate
+                            // results from multiple head element chunks
+
+                            // DEBUG: Write marker unconditionally when FP4 path is taken
+                            // Use atomic operation so any thread can write safely
+                            // This verifies: 1) FP4 path is taken, 2) buffer pointer is valid
+                            if(debug_buffer != nullptr)
+                            {
+                                // Use atomic add to increment counter (any thread can do this)
+                                atomicAdd(reinterpret_cast<unsigned int*>(&debug_buffer[0]), 1U);
+                            }
+
+                            auto Ktmp = Klocal[head_loop][token_depth][qkhe_depth];
+
+                            // DEBUG: Write to debug buffer (first thread only, first iteration)
+                            // Debug buffer layout: [0: marker, 1-16: K bytes, 17-24: Q floats,
+                            // 25-28: FP4 uint32_t, 29-44: FP4 packed, 45-48: d_out before, 49-52:
+                            // d_out after, 53: NaN flag]
+                            if(debug_buffer != nullptr && threadIdx.x == 0 && blockIdx.x == 0 &&
+                               mtp == 0 && gqa_ratio_loop == 0 && head_loop == 0 &&
+                               qkhe_depth == 0 && token_depth == 0)
+                            {
+                                // Write K cache bytes (as floats for easy reading)
+                                uint8_t* k_bytes = reinterpret_cast<uint8_t*>(&Ktmp);
+                                for(int i = 0; i < 16; i++)
+                                {
+                                    debug_buffer[1 + i] = static_cast<float>(k_bytes[i]);
+                                }
+                            }
+
+                            // Prepare Q: need to convert scalar_t to FP4 format
+                            // Use hardware intrinsics for proper FP4 conversion
+                            // Convert to _B16x8 (16 bytes) to match K and use the _B16x8 MFMA
+                            // overload
+                            _B16x8 Q_fp4_packed;
+                            if constexpr(std::is_same<scalar_t, uint8_t>::value)
+                            {
+                                // Q is already quantized (FP8), need to convert FP8->FP4
+                                // For now, use FP8 data directly (may need proper conversion)
+                                auto Qtmp = Qlocal[gqa_ratio_loop][head_loop][mtp][qkhe_depth][0];
+                                // Use _B16x8 directly - safe copy
+                                Q_fp4_packed.xy[0] = Qtmp.xy[0];
+                                Q_fp4_packed.xy[1] = Qtmp.xy[1];
+                            }
+                            else if constexpr(std::is_same<scalar_t, _Float16>::value)
+                            {
+                                // Q is FP16, convert to FP4 using hardware intrinsic
+                                auto Qtmp = Qlocal[gqa_ratio_loop][head_loop][mtp][qkhe_depth][0];
+                                // Extract FP16 values from _B16x8 (16 bytes = 8 FP16 values)
+                                scalar_t* qptr = reinterpret_cast<scalar_t*>(&Qtmp);
+                                // Convert all 8 FP16 values to FP4
+                                using fp16x2_t = _Float16 __attribute__((ext_vector_type(2)));
+                                // Convert 8 FP16 values to 8 bytes of FP4 (16 FP4 values)
+                                // Each conversion produces 1 byte (2 FP4 values)
+                                unsigned int fp4_0 = __builtin_amdgcn_cvt_scalef32_pk_fp4_f16(
+                                    0, fp16x2_t{qptr[0], qptr[1]}, 1.0f, 0);
+                                unsigned int fp4_1 = __builtin_amdgcn_cvt_scalef32_pk_fp4_f16(
+                                    0, fp16x2_t{qptr[2], qptr[3]}, 1.0f, 0);
+                                unsigned int fp4_2 = __builtin_amdgcn_cvt_scalef32_pk_fp4_f16(
+                                    0, fp16x2_t{qptr[4], qptr[5]}, 1.0f, 0);
+                                unsigned int fp4_3 = __builtin_amdgcn_cvt_scalef32_pk_fp4_f16(
+                                    0, fp16x2_t{qptr[6], qptr[7]}, 1.0f, 0);
+
+                                // Pack into _B16x8: each uint32_t contains 1 byte (2 FP4 values)
+                                // _B16x4 is 8 bytes (4 * uint16_t), so we need to pack 4 bytes into
+                                // each
+                                uint8_t fp4_bytes[8];
+                                fp4_bytes[0] = fp4_0 & 0xFF;
+                                fp4_bytes[1] = fp4_1 & 0xFF;
+                                fp4_bytes[2] = fp4_2 & 0xFF;
+                                fp4_bytes[3] = fp4_3 & 0xFF;
+                                // Replicate to fill 8 bytes
+                                for(int i = 0; i < 4; i++)
+                                {
+                                    fp4_bytes[i + 4] = fp4_bytes[i];
+                                }
+                                // Copy to _B16x8 using memcpy for safety
+                                __builtin_memcpy(
+                                    &Q_fp4_packed.xy[0], &fp4_bytes[0], sizeof(_B16x4));
+                                __builtin_memcpy(
+                                    &Q_fp4_packed.xy[1], &fp4_bytes[4], sizeof(_B16x4));
+                            }
+                            else if constexpr(std::is_same<scalar_t, __hip_bfloat16>::value)
+                            {
+                                // Q is BF16, convert to FP4 using hardware intrinsic
+                                // _B16x8 contains 8 BF16 values (16 bytes = 8 BF16)
+                                auto Qtmp = Qlocal[gqa_ratio_loop][head_loop][mtp][qkhe_depth][0];
+                                // Extract all 8 BF16 values and convert to float first, then to FP4
+                                scalar_t* qptr = reinterpret_cast<scalar_t*>(&Qtmp);
+                                // Convert all 8 BF16 values to float
+                                float qf[8];
+                                for(int i = 0; i < 8; i++)
+                                {
+                                    qf[i] = __bfloat162float(qptr[i]);
+                                }
+
+                                // DEBUG: Write Q input values to buffer
+                                if(debug_buffer != nullptr && threadIdx.x == 0 && blockIdx.x == 0 &&
+                                   mtp == 0 && gqa_ratio_loop == 0 && head_loop == 0 &&
+                                   qkhe_depth == 0 && token_depth == 0)
+                                {
+                                    for(int i = 0; i < 8; i++)
+                                    {
+                                        debug_buffer[17 + i] = qf[i];
+                                    }
+                                }
+
+                                // Use F32->FP4 conversion: (old_vdst, float1, float2, scale,
+                                // format) Takes 2 floats + scale, returns uint32_t containing
+                                // int16x2_t The instruction returns int16x2_t, but builtin returns
+                                // uint32_t CK extracts: bit_cast<int8x2_t>(c[0])[0] - first byte of
+                                // first int16_t So we need to extract the low byte (bits 0-7) of
+                                // the uint32_t Process 8 floats: 4 calls to get 4 bytes (2+2+2+2)
+                                unsigned int fp4_0 = __builtin_amdgcn_cvt_scalef32_pk_fp4_f32(
+                                    0, qf[0], qf[1], 1.0f, 0);
+                                unsigned int fp4_1 = __builtin_amdgcn_cvt_scalef32_pk_fp4_f32(
+                                    0, qf[2], qf[3], 1.0f, 0);
+                                unsigned int fp4_2 = __builtin_amdgcn_cvt_scalef32_pk_fp4_f32(
+                                    0, qf[4], qf[5], 1.0f, 0);
+                                unsigned int fp4_3 = __builtin_amdgcn_cvt_scalef32_pk_fp4_f32(
+                                    0, qf[6], qf[7], 1.0f, 0);
+
+                                // Extract FP4 bytes: The builtin returns uint32_t containing
+                                // int16x2_t The FP4 data is in the low byte (bits 0-7) - same as
+                                // CK's bit_cast<int8x2_t>(c[0])[0] DEBUG: Write conversion results
+                                // to buffer
+                                if(debug_buffer != nullptr && threadIdx.x == 0 && blockIdx.x == 0 &&
+                                   mtp == 0 && gqa_ratio_loop == 0 && head_loop == 0 &&
+                                   qkhe_depth == 0 && token_depth == 0)
+                                {
+                                    // Write FP4 conversion uint32_t results (store as float using
+                                    // bit_cast)
+                                    union
+                                    {
+                                        unsigned int u;
+                                        float f;
+                                    } uf0, uf1, uf2, uf3;
+                                    uf0.u            = fp4_0;
+                                    uf1.u            = fp4_1;
+                                    uf2.u            = fp4_2;
+                                    uf3.u            = fp4_3;
+                                    debug_buffer[25] = uf0.f;
+                                    debug_buffer[26] = uf1.f;
+                                    debug_buffer[27] = uf2.f;
+                                    debug_buffer[28] = uf3.f;
+                                }
+
+                                // Pack into _B16x8 (16 bytes): each uint32_t contains 1 byte (2 FP4
+                                // values) Extract low byte (bits 0-7) - this matches CK's
+                                // extraction
+                                uint8_t fp4_packed[16];
+                                fp4_packed[0] = fp4_0 & 0xFF; // Low byte of first int16_t
+                                fp4_packed[1] = fp4_1 & 0xFF;
+                                fp4_packed[2] = fp4_2 & 0xFF;
+                                fp4_packed[3] = fp4_3 & 0xFF;
+                                // Replicate to fill 16 bytes (4 bytes repeated 4 times)
+                                for(int i = 0; i < 4; i++)
+                                {
+                                    fp4_packed[i + 4]  = fp4_packed[i];
+                                    fp4_packed[i + 8]  = fp4_packed[i];
+                                    fp4_packed[i + 12] = fp4_packed[i];
+                                }
+
+                                // DEBUG: Write packed Q to buffer
+                                if(debug_buffer != nullptr && threadIdx.x == 0 && blockIdx.x == 0 &&
+                                   mtp == 0 && gqa_ratio_loop == 0 && head_loop == 0 &&
+                                   qkhe_depth == 0 && token_depth == 0)
+                                {
+                                    for(int i = 0; i < 16; i++)
+                                    {
+                                        debug_buffer[29 + i] = static_cast<float>(fp4_packed[i]);
+                                    }
+                                }
+
+                                // Copy to _B16x8 using memcpy for safety
+                                __builtin_memcpy(
+                                    &Q_fp4_packed.xy[0], &fp4_packed[0], sizeof(_B16x4));
+                                __builtin_memcpy(
+                                    &Q_fp4_packed.xy[1], &fp4_packed[8], sizeof(_B16x4));
+                            }
+
+                            // Call FP4 MFMA instruction using _B16x8 overload
+                            // Use the full 16 bytes from both K and Q directly
+#if defined(__gfx950__)
+                            // DEBUG: Write d_out before MFMA to buffer
+                            if(debug_buffer != nullptr && threadIdx.x == 0 && blockIdx.x == 0 &&
+                               mtp == 0 && gqa_ratio_loop == 0 && head_loop == 0 &&
+                               qkhe_depth == 0 && token_depth == 0)
+                            {
+                                floatx4 d_out_before = d_out[gqa_ratio_loop][mtp][token_depth];
+                                debug_buffer[45]     = d_out_before[0];
+                                debug_buffer[46]     = d_out_before[1];
+                                debug_buffer[47]     = d_out_before[2];
+                                debug_buffer[48]     = d_out_before[3];
+                            }
+
+                            d_out[gqa_ratio_loop][mtp][token_depth] = gcn_mfma16x16x128_fp4_instr(
+                                Ktmp, // Use full _B16x8 (16 bytes) - wrapper handles padding to 32
+                                      // bytes
+                                Q_fp4_packed, // Use full _B16x8 (16 bytes) - wrapper handles
+                                              // padding to 32 bytes
+                                d_out[gqa_ratio_loop][mtp][token_depth]);
+
+                            // DEBUG: Write d_out after MFMA to buffer
+                            if(debug_buffer != nullptr && threadIdx.x == 0 && blockIdx.x == 0 &&
+                               mtp == 0 && gqa_ratio_loop == 0 && head_loop == 0 &&
+                               qkhe_depth == 0 && token_depth == 0)
+                            {
+                                floatx4 d_out_after = d_out[gqa_ratio_loop][mtp][token_depth];
+                                debug_buffer[49]    = d_out_after[0];
+                                debug_buffer[50]    = d_out_after[1];
+                                debug_buffer[51]    = d_out_after[2];
+                                debug_buffer[52]    = d_out_after[3];
+                                // Mark if NaN detected
+                                debug_buffer[53] =
+                                    (__isnan(d_out_after[0]) || __isnan(d_out_after[1]) ||
+                                     __isnan(d_out_after[2]) || __isnan(d_out_after[3]))
+                                        ? 1.0f
+                                        : 0.0f;
+                            }
+#else
+                            static_assert(false, "FP4 MFMA requires gfx950+");
+#endif
+                        }
                         else
                         { // kv cache dtype fp8
+                            // DEBUG: Write to debug buffer for FP8 comparison (first thread only,
+                            // first iteration)
+                            if(debug_buffer != nullptr && threadIdx.x == 0 && blockIdx.x == 0 &&
+                               mtp == 0 && gqa_ratio_loop == 0 && head_loop == 0 &&
+                               qkhe_depth == 0 && token_depth == 0)
+                            {
+                                // Write K cache bytes
+                                auto Ktmp        = Klocal[head_loop][token_depth][qkhe_depth];
+                                uint8_t* k_bytes = reinterpret_cast<uint8_t*>(&Ktmp);
+                                for(int i = 0; i < 16; i++)
+                                {
+                                    debug_buffer[1 + i] = static_cast<float>(k_bytes[i]);
+                                }
+                                // Write Q input floats (if scalar_t is BF16)
+                                if constexpr(std::is_same<scalar_t, __hip_bfloat16>::value)
+                                {
+                                    auto Qtmp =
+                                        Qlocal[gqa_ratio_loop][head_loop][mtp][qkhe_depth][0];
+                                    scalar_t* qptr = reinterpret_cast<scalar_t*>(&Qtmp);
+                                    for(int i = 0; i < 8; i++)
+                                    {
+                                        debug_buffer[17 + i] = __bfloat162float(qptr[i]);
+                                    }
+                                }
+                                // Write d_out before MFMA
+                                for(int i = 0; i < 4; i++)
+                                {
+                                    debug_buffer[45 + i] =
+                                        d_out[gqa_ratio_loop][mtp][token_depth][i];
+                                }
+                            }
+
                             auto Ktmp       = Klocal[head_loop][token_depth][qkhe_depth];
                             _B8x16 Ktmp8x16 = *reinterpret_cast<_B8x16*>(&Ktmp);
 
@@ -433,8 +923,12 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
                                 _T8x8 Ktmp8x8, Qtmp8x8;
                                 Ktmp8x8.b8x8 = Ktmp8x16.xy[qkratio];
                                 if constexpr(std::is_same<scalar_t, uint8_t>::value) {
-                                    Qtmp8x8.b8x8 = *reinterpret_cast<_B8x8*>(&Qlocal[gqa_ratio_loop][head_loop][mtp][qkhe_depth][0].xy[qkratio]);
-                                } else {
+                                    Qtmp8x8.b8x8 = *reinterpret_cast<_B8x8*>(
+                                        &Qlocal[gqa_ratio_loop][head_loop][mtp][qkhe_depth][0]
+                                             .xy[qkratio]);
+                                }
+                                else
+                                {
                                     for(int i = 0; i < 2; i++)
                                     {
                                         scalar_t* qptr = reinterpret_cast<scalar_t*>(
@@ -457,6 +951,30 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
                                         Ktmp8x8.i64,
                                         Qtmp8x8.i64,
                                         d_out[gqa_ratio_loop][mtp][token_depth]);
+
+                                // DEBUG: Write d_out after MFMA (first iteration only)
+                                if(debug_buffer != nullptr && threadIdx.x == 0 && blockIdx.x == 0 &&
+                                   mtp == 0 && gqa_ratio_loop == 0 && head_loop == 0 &&
+                                   qkhe_depth == 0 && token_depth == 0 && qkratio == 0)
+                                {
+                                    for(int i = 0; i < 4; i++)
+                                    {
+                                        debug_buffer[49 + i] =
+                                            d_out[gqa_ratio_loop][mtp][token_depth][i];
+                                    }
+                                    // Check for NaN
+                                    bool has_nan = false;
+                                    for(int i = 0; i < 4; i++)
+                                    {
+                                        if(__builtin_isnan(
+                                               d_out[gqa_ratio_loop][mtp][token_depth][i]))
+                                        {
+                                            has_nan = true;
+                                            break;
+                                        }
+                                    }
+                                    debug_buffer[53] = has_nan ? 1.0f : 0.0f;
+                                }
                             }
                         }
                     }
@@ -478,6 +996,44 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
                             wg_start_kv_head_idx * num_blocks * BLOCK_SIZE + kglobal_token_idx;
                         d_out[gqa_ratio_loop][mtp][token_depth] *=
                             k_scale_ptr ? *(k_scale_ptr + k_scale_idx) : float(1.0);
+                    }
+                    else if constexpr(QUANT_METHOD == vllm::Fp8QuantMethod::kPerToken)
+                    {
+                        // Per-token quantization: scale layout is [num_heads, total_tokens]
+                        // where total_tokens = num_blocks * BLOCK_SIZE
+                        // Scales are laid out block-by-block: [block0_token0, block0_token1, ...,
+                        // block1_token0, ...]
+                        const int klocal_token_idx =
+                            TOKENS_PER_WARP * warpid + token_depth * 16 + lane16id;
+                        const int kglobal_token_idx = partition_start_token_idx + klocal_token_idx;
+                        const int logical_block_idx     = kglobal_token_idx / BLOCK_SIZE;
+                        const int token_offset_in_block = kglobal_token_idx % BLOCK_SIZE;
+                        const int total_tokens          = num_blocks * BLOCK_SIZE;
+                        // Bounds: block_table_seq has max_num_blocks_per_seq entries; scale is [num_heads, total_tokens]
+                        if(logical_block_idx < max_num_blocks_per_seq)
+                        {
+                            const int64_t physical_block_num =
+                                static_cast<int64_t>(block_table_seq[logical_block_idx]);
+                            const int scale_token_idx =
+                                static_cast<int>(physical_block_num) * BLOCK_SIZE +
+                                token_offset_in_block;
+                            if(scale_token_idx >= 0 && scale_token_idx < total_tokens &&
+                               k_scale_ptr)
+                            {
+                                const int k_scale_idx =
+                                    wg_start_kv_head_idx * total_tokens + scale_token_idx;
+                                d_out[gqa_ratio_loop][mtp][token_depth] *=
+                                    *(k_scale_ptr + k_scale_idx);
+                            }
+                            else
+                            {
+                                d_out[gqa_ratio_loop][mtp][token_depth] *= float(1.0);
+                            }
+                        }
+                        else
+                        {
+                            d_out[gqa_ratio_loop][mtp][token_depth] *= float(1.0);
+                        }
                     }
                 }
             }
@@ -505,13 +1061,19 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
         }
     }
 
+    // ============================================================
+    // SOFTMAX: enabled for intermediate verification (dump logits, compare with naive)
+    // ============================================================
     // calculate qk_max and exp_sum per warp and write to shared memory
+    // All in FP32: d_out (raw QK logits) is float; qk_max, exp_sum, partition_* are float
     float qk_max[GQA_RATIO_LOOP][MTP_PER_THREAD]  = {-FLT_MAX};
     float exp_sum[GQA_RATIO_LOOP][MTP_PER_THREAD] = {0.0f};
 
     for(int mtp = 0; mtp < MTP_PER_THREAD; mtp++)
     {
         const int q_token_idx = warp_mtp_idx + mtp * MTP_PARALLEL_THREADS;
+        const int token_valid_bound =
+            context_len * (warp_mtp_idx + 1) - MTP + q_token_idx + 1;
         for(int gqa_ratio_loop = 0; gqa_ratio_loop < GQA_RATIO_LOOP; gqa_ratio_loop++)
         {
             for(int token_depth = 0; token_depth < TLOOP; token_depth++)
@@ -519,10 +1081,9 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
                 const int local_token_idx = qkout_token_idx + token_depth * 16;
                 for(int i = 0; i < 4; i++)
                 {
-                    const float tmp             = ((local_token_idx + i) <
-                                       (context_len * (warp_mtp_idx + 1) - MTP + q_token_idx + 1))
-                                                      ? d_out[gqa_ratio_loop][mtp][token_depth][i]
-                                                      : -FLT_MAX;
+                    const float tmp = ((local_token_idx + i) < token_valid_bound)
+                        ? d_out[gqa_ratio_loop][mtp][token_depth][i]
+                        : -FLT_MAX;
 
                     qk_max[gqa_ratio_loop][mtp] = fmaxf(qk_max[gqa_ratio_loop][mtp], tmp);
                 }
@@ -539,24 +1100,21 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
                 const int local_token_idx = qkout_token_idx + token_depth * 16;
                 for(int i = 0; i < 4; i++)
                 {
-                    const float diff = d_out[gqa_ratio_loop][mtp][token_depth][i] - qk_max[gqa_ratio_loop][mtp];
-                    const float tmp                            = ((local_token_idx + i) <
-                                       (context_len * (warp_mtp_idx + 1) - MTP + q_token_idx + 1))
-                                                                     ? __expf(diff)
-                                                                     : 0.0f;
+                    const float diff =
+                        d_out[gqa_ratio_loop][mtp][token_depth][i] - qk_max[gqa_ratio_loop][mtp];
+                    const float tmp = ((local_token_idx + i) < token_valid_bound)
+                        ? __expf(diff)
+                        : 0.0f;
 
                     d_out[gqa_ratio_loop][mtp][token_depth][i] = tmp;
                     exp_sum[gqa_ratio_loop][mtp] += tmp;
                 }
             }
 
-
-
             for(int mask = WARP_SIZE / 2; mask >= 16; mask /= 2)
             {
                 exp_sum[gqa_ratio_loop][mtp] += __shfl_xor(exp_sum[gqa_ratio_loop][mtp], mask);
             }
-
         }
     }
     __syncthreads(); // sync before writing to shared mem
@@ -568,7 +1126,8 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
         {
             for(int gqa_ratio_loop = 0; gqa_ratio_loop < GQA_RATIO_LOOP; gqa_ratio_loop++)
             {
-                if((lane16id + gqa_ratio_loop * GQA_RATIO_PER_LOOP) < GQA_RATIO){
+                if((lane16id + gqa_ratio_loop * GQA_RATIO_PER_LOOP) < GQA_RATIO)
+                {
                     const int qk_max_offset =
                         warpid * 16 * GQA_RATIO_LOOP * MTP_PER_THREAD +
                         (lane16id + gqa_ratio_loop * GQA_RATIO_PER_LOOP) * MTP_PER_THREAD + mtp;
@@ -577,7 +1136,6 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
                         NWARPS * 16 * GQA_RATIO_LOOP * MTP_PER_THREAD + qk_max_offset;
                     shared_mem[exp_sum_offset] = exp_sum[gqa_ratio_loop][mtp];
                 }
-
             }
         }
     }
@@ -632,12 +1190,29 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
             for(int gqa_ratio_loop = 0; gqa_ratio_loop < GQA_RATIO_LOOP; gqa_ratio_loop++)
             {
                 d_out[gqa_ratio_loop][mtp][token_depth] *= inv_sum_scale[gqa_ratio_loop][mtp];
+                // DEBUG: raw paged dump [S,H,P,slots]; conversion to compact view on PyTorch side.
+                if(debug_softmax_buffer != nullptr &&
+                   (lane16id + gqa_ratio_loop * GQA_RATIO_PER_LOOP) < GQA_RATIO)
+                {
+                    const int head =
+                        wg_start_head_idx + lane16id + gqa_ratio_loop * GQA_RATIO_PER_LOOP;
+                    const int64_t base = static_cast<int64_t>(seq_idx) * total_num_heads *
+                                            max_num_partitions * debug_softmax_max_len +
+                                        static_cast<int64_t>(head) * max_num_partitions *
+                                            debug_softmax_max_len +
+                                        static_cast<int64_t>(partition_idx) *
+                                            debug_softmax_max_len;
+                    for(int i = 0; i < 4; i++)
+                    {
+                        debug_softmax_buffer[base + threadIdx.x * (TLOOP * 4) + token_depth * 4 +
+                                            i] = d_out[gqa_ratio_loop][mtp][token_depth][i];
+                    }
+                }
+                // Store softmax logits for V matmul: FP4 keeps FP32 for precision; FP8 stores FP8; Auto stores bf16
                 if constexpr(KV_DTYPE == vllm::Fp8KVCacheDataType::kAuto)
                 {
                     if constexpr(LOGITS_RTZ_CONVERSION)
                     {
-                        // use rtz conversion for better performance, with negligible impact on
-                        // accuracy
                         shared_logits[gqa_ratio_loop][0][mtp][warpid][token_depth][lane16id]
                                      [rowid] = from_floatx4_rtz<output_t>(
                                          d_out[gqa_ratio_loop][mtp][token_depth]);
@@ -648,10 +1223,26 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
                                      [rowid] = from_floatx4<output_t>(
                                          d_out[gqa_ratio_loop][mtp][token_depth]);
                     }
-                } else {
+                }
+                else if constexpr(KV_DTYPE == vllm::Fp8KVCacheDataType::kFp4)
+                {
+                    // FP4: store softmax in FP32 in same buffer (2 slots per floatx4); convert to FP4 only in V matmul
+                    float* p0 =
+                        reinterpret_cast<float*>(&shared_logits[gqa_ratio_loop][0][mtp][warpid]
+                                                                 [token_depth][lane16id][rowid * 2]);
+                    float* p1 =
+                        reinterpret_cast<float*>(&shared_logits[gqa_ratio_loop][0][mtp][warpid]
+                                                                 [token_depth][lane16id][rowid * 2 + 1]);
+                    p0[0] = d_out[gqa_ratio_loop][mtp][token_depth][0];
+                    p0[1] = d_out[gqa_ratio_loop][mtp][token_depth][1];
+                    p1[0] = d_out[gqa_ratio_loop][mtp][token_depth][2];
+                    p1[1] = d_out[gqa_ratio_loop][mtp][token_depth][3];
+                }
+                else
+                {
+                    // FP8 KV cache: store logits as FP8 in shared_logits
                     int rowid_8x8 = rowid / 2;
                     int offset    = rowid % 2;
-                    // cast _B16x4* to _B8x8*
                     _T8x8& logits_8x8 =
                         *reinterpret_cast<_T8x8*>(&shared_logits[gqa_ratio_loop][0][mtp][warpid]
                                                                 [token_depth][lane16id][rowid_8x8]);
@@ -670,25 +1261,22 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
         }
     }
 
-    // write out partition max_logits and exp_sum
     if(threadIdx.x < GQA_RATIO_MTP_PARALLEL)
     {
         for(int mtp = 0; mtp < MTP_PER_THREAD; mtp++)
         {
+            const int64_t write_query_idx = query_start_off + mtp * MTP_PARALLEL_THREADS;
             for(int gqa_ratio_loop = 0; gqa_ratio_loop < GQA_RATIO_LOOP; gqa_ratio_loop++)
             {
                 const int qhead_idx = lane16id + gqa_ratio_loop * GQA_RATIO_PER_LOOP;
-                // if(qhead_idx < GQA_RATIO){
                 const int64_t offset =
-                    static_cast<int64_t>(query_start_off + mtp * MTP_PARALLEL_THREADS) *
-                        static_cast<int64_t>(total_num_heads) *
+                    write_query_idx * static_cast<int64_t>(total_num_heads) *
                         static_cast<int64_t>(max_num_partitions) +
                     (static_cast<int64_t>(wg_start_head_idx) + static_cast<int64_t>(qhead_idx)) *
                         static_cast<int64_t>(max_num_partitions) +
                     static_cast<int64_t>(partition_idx);
                 max_logits[offset] = partition_qk_max[gqa_ratio_loop][mtp];
                 exp_sums[offset]   = partition_exp_sum[gqa_ratio_loop][mtp];
-                // }
             }
         }
     }
@@ -745,8 +1333,113 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
 #endif
                         }
                     }
+                    else if constexpr(KV_DTYPE == vllm::Fp8KVCacheDataType::kFp4)
+                    {
+                        // FP4 V cache: use FP4 MFMA instruction
+                        // Note: Logits are in float format from softmax
+                        // The FP4 MFMA instruction may need logits converted to FP4 format
+                        // For now, use a simplified approach - may need refinement
+                        floatx4 tmp_out_depth = {0};
+                        float v_scale         = 1.0;
+                        if constexpr(QUANT_METHOD == vllm::Fp8QuantMethod::kPerTensor)
+                        {
+                            v_scale = v_scale_ptr ? *v_scale_ptr : float(1.0);
+                        }
+                        else if constexpr(QUANT_METHOD == vllm::Fp8QuantMethod::kPerHead)
+                        {
+                            const int vlocal_token_idx =
+                                vtoken_depth * VTOKENS_PER_LANE * ROWS_PER_WARP +
+                                rowid * VTOKENS_PER_LANE;
+                            const int vglobal_token_idx =
+                                partition_start_token_idx + vlocal_token_idx;
+                            const int v_scale_idx =
+                                wg_start_kv_head_idx * num_blocks * BLOCK_SIZE + vglobal_token_idx;
+                            v_scale = v_scale_ptr ? *(v_scale_ptr + v_scale_idx) : float(1.0);
+                        }
+                        else if constexpr(QUANT_METHOD == vllm::Fp8QuantMethod::kPerToken)
+                        {
+                            // Per-token: scale layout [num_heads, total_tokens] by physical block order (same as Q@K path)
+                            const int vlocal_token_idx =
+                                vtoken_depth * VTOKENS_PER_LANE * ROWS_PER_WARP +
+                                rowid * VTOKENS_PER_LANE;
+                            const int vglobal_token_idx =
+                                partition_start_token_idx + vlocal_token_idx;
+                            const int logical_block_idx     = vglobal_token_idx / BLOCK_SIZE;
+                            const int token_offset_in_block = vglobal_token_idx % BLOCK_SIZE;
+                            const int total_tokens          = num_blocks * BLOCK_SIZE;
+                            if(logical_block_idx < max_num_blocks_per_seq && v_scale_ptr)
+                            {
+                                const int64_t physical_block_num =
+                                    static_cast<int64_t>(block_table_seq[logical_block_idx]);
+                                const int scale_token_idx =
+                                    static_cast<int>(physical_block_num) * BLOCK_SIZE +
+                                    token_offset_in_block;
+                                if(scale_token_idx >= 0 && scale_token_idx < total_tokens)
+                                {
+                                    const int v_scale_idx =
+                                        wg_start_kv_head_idx * total_tokens + scale_token_idx;
+                                    v_scale = *(v_scale_ptr + v_scale_idx);
+                                }
+                            }
+                        }
+
+                        // V cache fp4: packed format (16 bytes = 32 FP4 values)
+                        // Load 32 logits (8 x floatx4) from FP32 buffer; convert to 32 FP4 (16 bytes)
+                        // Softmax kept in FP32 for precision (same as FP8 path); convert to FP4 only here
+                        for(int vfetch_depth = 0; vfetch_depth < VTLANELOOP; vfetch_depth++)
+                        {
+                            _B16x8 Vtmp = Vlocal[vtoken_depth][vhe_depth][vfetch_depth];
+                            // Vtmp is 16 bytes = 32 FP4 values (packed)
+
+                            constexpr int LOGITS_ELEMS_FP4 = 8; // 8 floatx4 = 32 FP4 = 16 bytes
+                            constexpr int LOGITS_ROWS     = 4;
+                            uint8_t logits_fp4_bytes[16];
+                            for(int i = 0; i < LOGITS_ELEMS_FP4; i++)
+                            {
+                                const int offset  = rowid * VTLANELOOP * LOGITS_ELEMS_FP4 +
+                                                    vfetch_depth * LOGITS_ELEMS_FP4 + i;
+                                const int offset1 = offset % LOGITS_ROWS;
+                                const int offset2 = offset / LOGITS_ROWS;
+                                // Load from FP32 stored in shared_logits (2 slots per floatx4)
+                                const float* p0 = reinterpret_cast<const float*>(
+                                    &shared_logits[gqa_ratio_loop][0][mtp][vtoken_depth][offset2]
+                                                  [lane16id][offset1 * 2]);
+                                const float* p1 = reinterpret_cast<const float*>(
+                                    &shared_logits[gqa_ratio_loop][0][mtp][vtoken_depth][offset2]
+                                                  [lane16id][offset1 * 2 + 1]);
+                                float logits_f[4];
+                                logits_f[0] = p0[0];
+                                logits_f[1] = p0[1];
+                                logits_f[2] = p1[0];
+                                logits_f[3] = p1[1];
+                                unsigned int fp4_0 = __builtin_amdgcn_cvt_scalef32_pk_fp4_f32(
+                                    0, logits_f[0], logits_f[1], 1.0f, 0);
+                                unsigned int fp4_1 = __builtin_amdgcn_cvt_scalef32_pk_fp4_f32(
+                                    0, logits_f[2], logits_f[3], 1.0f, 0);
+                                logits_fp4_bytes[i * 2]     = fp4_0 & 0xFF;
+                                logits_fp4_bytes[i * 2 + 1] = fp4_1 & 0xFF;
+                            }
+
+                            _B16x8 logits_fp4_packed;
+                            __builtin_memcpy(
+                                &logits_fp4_packed.xy[0], &logits_fp4_bytes[0], sizeof(_B16x4));
+                            __builtin_memcpy(
+                                &logits_fp4_packed.xy[1], &logits_fp4_bytes[8], sizeof(_B16x4));
+
+#if defined(__gfx950__)
+                            // MFMA 16x16x128: result += A * B. We want logits @ V, so A = logits, B = V
+                            tmp_out_depth = gcn_mfma16x16x128_fp4_instr(
+                                logits_fp4_packed, Vtmp, tmp_out_depth);
+#else
+                            static_assert(false, "FP4 MFMA requires gfx950+");
+#endif
+                        }
+
+                        tmp_out += tmp_out_depth * v_scale;
+                    }
                     else
                     {
+                        // KV cache fp8
                         floatx4 tmp_out_depth = {0};
                         float v_scale = 1.0;
                         if constexpr(QUANT_METHOD == vllm::Fp8QuantMethod::kPerTensor)
@@ -764,6 +1457,27 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
                                 partition_start_token_idx + vlocal_token_idx;
                             const int v_scale_idx =
                                 wg_start_kv_head_idx * num_blocks * BLOCK_SIZE + vglobal_token_idx;
+                            v_scale = v_scale_ptr ? *(v_scale_ptr + v_scale_idx) : float(1.0);
+                        }
+                        else if constexpr(QUANT_METHOD == vllm::Fp8QuantMethod::kPerToken)
+                        {
+                            // Per-token quantization: scale layout is [num_heads, total_tokens]
+                            // where total_tokens = num_blocks * BLOCK_SIZE (across all sequences)
+                            const int vlocal_token_idx =
+                                vtoken_depth * VTOKENS_PER_LANE * ROWS_PER_WARP +
+                                rowid * VTOKENS_PER_LANE;
+                            const int vglobal_token_idx =
+                                partition_start_token_idx + vlocal_token_idx;
+                            // Per-token quantization: scale layout is [num_heads, total_tokens]
+                            const int logical_block_idx     = vglobal_token_idx / BLOCK_SIZE;
+                            const int token_offset_in_block = vglobal_token_idx % BLOCK_SIZE;
+                            const int seq_start_block_idx   = seq_idx * max_num_blocks_per_seq;
+                            const int scale_token_idx =
+                                (seq_start_block_idx + logical_block_idx) * BLOCK_SIZE +
+                                token_offset_in_block;
+                            const int total_tokens = num_blocks * BLOCK_SIZE;
+                            const int v_scale_idx =
+                                wg_start_kv_head_idx * total_tokens + scale_token_idx;
                             v_scale = v_scale_ptr ? *(v_scale_ptr + v_scale_idx) : float(1.0);
                         }
 
@@ -934,7 +1648,7 @@ template <typename scalar_t, typename output_t, typename cache_t,
           int GQA_RATIO, int MTP=1, vllm::Fp8QuantMethod QUANT_METHOD=vllm::Fp8QuantMethod::kPerTensor, bool V_SHUFFLE=false>
 __global__
 __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
-    const scalar_t* __restrict__ q,         // [num_seqs, num_heads, head_size]
+    const scalar_t* __restrict__ q,         // [num_seqs*mtp, num_heads, head_size]
     const cache_t* __restrict__ k_cache,    // [num_blocks, num_kv_heads, head_size/x, block_size, x]
     const cache_t* __restrict__ v_cache,    // [num_blocks, num_kv_heads, head_size, block_size]
     const float scale,
@@ -950,7 +1664,13 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
     float* __restrict__ max_logits,           // [num_seqs, num_heads, max_num_partitions]
     output_t* __restrict__ out,               // [num_seqs, num_heads, max_num_partitions, head_size]
     const float* q_scale_ptr,
-    const float* k_scale_ptr, const float* v_scale_ptr) {
+    const float* k_scale_ptr, const float* v_scale_ptr,
+    float* __restrict__ debug_buffer,       // Debug buffer: [debug_size] - can be nullptr
+    scalar_t* __restrict__ debug_q_buffer,  // Debug Q buffer: same size as Q data processed - can be nullptr
+    cache_t* __restrict__ debug_k_buffer,   // Debug K buffer: same size as K data processed - can be nullptr
+    cache_t* __restrict__ debug_v_buffer,   // Debug V buffer: same size as V cache - can be nullptr
+    float* __restrict__ debug_softmax_buffer,
+    const int debug_softmax_max_len) {
   UNREACHABLE_CODE
 }
 

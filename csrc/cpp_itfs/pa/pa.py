@@ -75,6 +75,11 @@ def paged_attention_rocm(
     partition_size=256,
     mtp=1,
     query_scale=None,
+    debug_buffer=None,
+    debug_q_buffer=None,
+    debug_k_buffer=None,
+    debug_v_buffer=None,
+    debug_softmax_buffer=None,
 ):
     import torch
 
@@ -86,11 +91,19 @@ def paged_attention_rocm(
         torch.float8_e4m3fnuz: "uint8_t",
         torch.float8_e4m3fn: "uint8_t",
     }
+    # FP4 is packed format (2 values per byte), stored as uint8_t
+    # Check if key_cache is FP4 (float4_e2m1fn_x2 or uint8 with fp4 format)
+    if hasattr(torch, 'float4_e2m1fn_x2'):
+        dtype_map[torch.float4_e2m1fn_x2] = "uint8_t"
+    # Also handle uint8_t as potential FP4 format
+    if torch.uint8 not in dtype_map:
+        dtype_map[torch.uint8] = "uint8_t"
 
     warpSize = torch.cuda.get_device_properties(out.device).warp_size
 
     dtype = dtype_map[query.dtype]
-    kv_dtype = dtype_map[key_cache.dtype]
+    # For FP4, kv_cache_dtype should be "fp4" and key_cache.dtype should be uint8 or float4_e2m1fn_x2
+    kv_dtype = dtype_map.get(key_cache.dtype, "uint8_t")  # Default to uint8_t for FP4
     out_dtype = dtype_map[out.dtype]
 
     num_seqs = block_tables.size(0)
@@ -107,8 +120,22 @@ def paged_attention_rocm(
 
     quant_method = "vllm::Fp8QuantMethod::kPerTensor"
     if key_scale is not None:
-        if key_scale.numel() == (key_cache.size(0) * block_size * num_kv_heads):
-            quant_method = "vllm::Fp8QuantMethod::kPerHead"
+        # Determine quantization method based on scale tensor shape:
+        # Per-tensor: [1] or scalar
+        # Per-head: [num_heads, num_blocks, block_size] or flat equivalent
+        # Per-token: [num_heads, num_blocks * block_size] (2D tensor)
+        if key_scale.numel() == 1:
+            quant_method = "vllm::Fp8QuantMethod::kPerTensor"
+        elif key_scale.numel() == (key_cache.size(0) * block_size * num_kv_heads):
+            # Both per-head and per-token have the same numel
+            # Distinguish by shape: per-token is 2D [num_heads, total_tokens]
+            # while per-head could be 3D [num_heads, num_blocks, block_size] or flat
+            if len(key_scale.shape) == 2 and key_scale.shape[0] == num_kv_heads:
+                # 2D shape [num_heads, total_tokens] indicates per-token
+                quant_method = "vllm::Fp8QuantMethod::kPerToken"
+            else:
+                # Otherwise assume per-head
+                quant_method = "vllm::Fp8QuantMethod::kPerHead"
 
     func = compile(
         gqa_ratio,
@@ -197,6 +224,43 @@ def paged_attention_rocm(
         else ctypes.POINTER(ctypes.c_int)()
     )
 
+    debug_buffer_ptr = (
+        ctypes.cast(debug_buffer.data_ptr(), ctypes.POINTER(ctypes.c_float))
+        if debug_buffer is not None
+        else ctypes.POINTER(ctypes.c_float)()
+    )
+
+    debug_q_buffer_ptr = (
+        ctypes.cast(debug_q_buffer.data_ptr(), ctypes.c_void_p)
+        if debug_q_buffer is not None
+        else ctypes.c_void_p(0)
+    )
+
+    debug_k_buffer_ptr = (
+        ctypes.cast(debug_k_buffer.data_ptr(), ctypes.c_void_p)
+        if debug_k_buffer is not None
+        else ctypes.c_void_p(0)
+    )
+
+    debug_v_buffer_ptr = (
+        ctypes.cast(debug_v_buffer.data_ptr(), ctypes.c_void_p)
+        if debug_v_buffer is not None
+        else ctypes.c_void_p(0)
+    )
+
+    # Raw all-logits dump: [num_seqs, num_heads, max_num_partitions, 2048]; pass last dim (2048).
+    # Legacy 3D [num_seqs, num_heads, max_seq_len] used max_context_len; 4D uses shape[-1].
+    debug_softmax_max_len = (
+        int(debug_softmax_buffer.shape[-1])
+        if debug_softmax_buffer is not None
+        else 0
+    )
+    debug_softmax_buffer_ptr = (
+        ctypes.cast(debug_softmax_buffer.data_ptr(), ctypes.POINTER(ctypes.c_float))
+        if debug_softmax_buffer is not None
+        else ctypes.POINTER(ctypes.c_float)()
+    )
+
     func(
         out_ptr,
         exp_sums_ptr,
@@ -221,6 +285,12 @@ def paged_attention_rocm(
         k_scale_ptr,
         v_scale_ptr,
         fp8_out_scale_ptr,
+        debug_buffer_ptr,
+        debug_q_buffer_ptr,
+        debug_k_buffer_ptr,
+        debug_v_buffer_ptr,
+        debug_softmax_buffer_ptr,
+        debug_softmax_max_len,
         stream,
     )
     return out

@@ -167,7 +167,99 @@ __device__ __forceinline__ floatx4 gcn_mfma16x16x32_instr(const long& inpA,
     static_assert(false, "unsupported 8b dtype");
   }
 }
+
 #endif
+
+// FP4 MFMA instruction wrapper (16x16x128 tile size)
+// For FP4, uses f8f6f4 instruction with cbsz=4
+// The builtin expects: _ExtVector<8, int32_t> (32 bytes) for inputs
+// Signature: _ExtVector<4, float>(_ExtVector<8, int32_t>, _ExtVector<8, int32_t>, _ExtVector<4,
+// float>, ...)
+// Overload for _B16x8 (16 bytes) - preferred for K/V cache
+__device__ __forceinline__ floatx4
+gcn_mfma16x16x128_fp4_instr(const _B16x8& inpA, // Packed FP4 data (16 bytes = 32 FP4 values)
+                            const _B16x8& inpB, // Packed FP4 data or converted Q
+                            const floatx4& inpC)
+{
+#if defined(__gfx950__) && defined(__HIPCC__)
+    // Convert _B16x8 (16 bytes) to _ExtVector<8, int32_t> (32 bytes)
+    // The MFMA instruction expects 32 bytes, so we pad the 16-byte input
+    using int32x8_t = int32_t __attribute__((ext_vector_type(8)));
+
+    // Extract the two 8-byte halves from _B16x8
+    // _B16x4 is 8 bytes (4 * uint16_t = 8 bytes), so we can cast to long
+    // Use memcpy-style approach to avoid potential alignment issues
+    long inpA_low, inpA_high, inpB_low, inpB_high;
+    __builtin_memcpy(&inpA_low, &inpA.xy[0], sizeof(long));
+    __builtin_memcpy(&inpA_high, &inpA.xy[1], sizeof(long));
+    __builtin_memcpy(&inpB_low, &inpB.xy[0], sizeof(long));
+    __builtin_memcpy(&inpB_high, &inpB.xy[1], sizeof(long));
+
+    // Create 32-byte vectors: use full 16 bytes, pad with zeros to 32 bytes
+    union
+    {
+        long l[4];
+        int32x8_t v;
+    } vecA = {{inpA_low, inpA_high, 0, 0}}; // Full 16 bytes + padding
+    union
+    {
+        long l[4];
+        int32x8_t v;
+    } vecB = {{inpB_low, inpB_high, 0, 0}}; // Full 16 bytes + padding
+
+    return __builtin_amdgcn_mfma_scale_f32_16x16x128_f8f6f4(vecA.v,
+                                                            vecB.v,
+                                                            inpC,
+                                                            4,  // cbsz = 4 for FP4 E2M1
+                                                            0,  // blgp
+                                                            0,  // opselA
+                                                            0,  // scale_a (0 = no scale)
+                                                            0,  // opselB
+                                                            0); // scale_b (0 = no scale)
+#else
+    // For non-gfx950 or host compilation, return input unchanged
+    // This should not be called in practice for non-gfx950 devices
+    return inpC;
+#endif
+}
+
+// Overload for long (8 bytes) - for backward compatibility
+__device__ __forceinline__ floatx4
+gcn_mfma16x16x128_fp4_instr(const long& inpA, // Packed FP4 data (8 bytes = 16 FP4 values)
+                            const long& inpB, // Packed FP4 data or converted Q
+                            const floatx4& inpC)
+{
+#if defined(__gfx950__) && defined(__HIPCC__)
+    // Convert long (8 bytes) to _ExtVector<8, int32_t> (32 bytes)
+    // Replicate to fill 32 bytes (for cases where we only have 8 bytes)
+    using int32x8_t = int32_t __attribute__((ext_vector_type(8)));
+
+    union
+    {
+        long l[4];
+        int32x8_t v;
+    } vecA = {{inpA, inpA, 0, 0}}; // Replicate to fill 32 bytes
+    union
+    {
+        long l[4];
+        int32x8_t v;
+    } vecB = {{inpB, inpB, 0, 0}}; // Replicate to fill 32 bytes
+
+    return __builtin_amdgcn_mfma_scale_f32_16x16x128_f8f6f4(vecA.v,
+                                                            vecB.v,
+                                                            inpC,
+                                                            4,  // cbsz = 4 for FP4 E2M1
+                                                            0,  // blgp
+                                                            0,  // opselA
+                                                            0,  // scale_a (0 = no scale)
+                                                            0,  // opselB
+                                                            0); // scale_b (0 = no scale)
+#else
+    // For non-gfx950 or host compilation, return input unchanged
+    // This should not be called in practice for non-gfx950 devices
+    return inpC;
+#endif
+}
 
 template <typename T>
 __device__ __forceinline__ float to_float(const T& inp)

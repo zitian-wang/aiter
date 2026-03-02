@@ -24,6 +24,12 @@
                       const float* k_scale_ptr,         \
                       const float* v_scale_ptr,         \
                       const float* fp8_out_scale_ptr,   \
+                      float* debug_buffer,               \
+                      void* debug_q_buffer,              \
+                      void* debug_k_buffer,              \
+                      void* debug_v_buffer,               \
+                      float* debug_softmax_buffer,        \
+                      int debug_softmax_max_len,          \
                       void* stream)
 
 extern "C" {
@@ -54,6 +60,8 @@ FUNCTION_DEFINE
                                             {{kv_dtype}},
                                             {% if fp8_kv_dtype == 'auto' %}
                                             vllm::Fp8KVCacheDataType::kAuto,
+                                            {% elif fp8_kv_dtype == 'fp4' %}
+                                            vllm::Fp8KVCacheDataType::kFp4,
                                             {% else %}
                                             vllm::Fp8KVCacheDataType::kFp8E4M3,
                                             {% endif %}                              
@@ -82,7 +90,13 @@ FUNCTION_DEFINE
                                     tmp_out_ptr,
                                     q_scale_ptr,                                               
                                     k_scale_ptr,                    
-                                    v_scale_ptr);
+                                    v_scale_ptr,
+                                    debug_buffer,
+                                    debug_q_buffer ? reinterpret_cast<{{dtype}}*>(debug_q_buffer) : nullptr,
+                                    debug_k_buffer ? reinterpret_cast<{{kv_dtype}}*>(debug_k_buffer) : nullptr,
+                                    debug_v_buffer ? reinterpret_cast<{{kv_dtype}}*>(debug_v_buffer) : nullptr,
+                                    debug_softmax_buffer,
+                                    debug_softmax_max_len);
 
     dim3 reduce_grid(num_heads, num_seqs, {{mtp}});
     dim3 reduce_block(head_size);

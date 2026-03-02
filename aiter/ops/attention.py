@@ -228,6 +228,7 @@ def paged_attention_common(
         partition_size=256,
         mtp=1,
         q_scale=None,
+        debug_buffer=None,  # Debug buffer not used in this path
     )
     return output
 
@@ -402,6 +403,10 @@ def paged_attention_rocm(
     partition_size: int = 256,
     mtp: int = 1,
     q_scale: Optional[torch.Tensor] = None,
+    debug_buffer: Optional[torch.Tensor] = None,
+    debug_q_buffer: Optional[torch.Tensor] = None,
+    debug_k_buffer: Optional[torch.Tensor] = None,
+    debug_softmax_buffer: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     paged_attention_rocm_core(
         out,
@@ -425,6 +430,10 @@ def paged_attention_rocm(
         partition_size,
         mtp,
         q_scale,
+        debug_buffer,
+        debug_q_buffer,
+        debug_k_buffer,
+        debug_softmax_buffer,
     )
     return out
 
